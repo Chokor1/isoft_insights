@@ -1159,6 +1159,7 @@ isoft_insights.saveXlsx = function (res) {
 // Shared: clean printable table (Print -> Save as PDF)
 // --------------------------------------------------------------------------- //
 // opts: { title, company, meta: [..lines..], columns: [{label, num}], rows: [[cell,..]], landscape }
+// A row may instead be { sub: { columns, rows } }: a nested lines table under the previous row.
 isoft_insights.printTable = function (opts) {
 	opts = opts || {};
 	const esc = (s) => frappe.utils.escape_html(s == null ? '' : String(s));
@@ -1167,8 +1168,18 @@ isoft_insights.printTable = function (opts) {
 	if (!rows.length) { frappe.msgprint(__('Nothing to print.')); return; }
 
 	const head = cols.map((c) => `<th class="${c.num ? 'num' : ''}">${esc(c.label)}</th>`).join('');
-	const body = rows.map((r) => `<tr>${r.map((cell, i) =>
-		`<td class="${cols[i] && cols[i].num ? 'num' : ''}">${esc(cell)}</td>`).join('')}</tr>`).join('');
+	const cellsHtml = (r, cs) => r.map((cell, i) => `<td class="${cs[i] && cs[i].num ? 'num' : ''}">${esc(cell)}</td>`).join('');
+	const body = rows.map((r) => {
+		if (r && r.sub) {
+			const sc = r.sub.columns || [];
+			const sh = sc.map((c) => `<th class="${c.num ? 'num' : ''}">${esc(c.label)}</th>`).join('');
+			const sb = (r.sub.rows || []).map((x) => `<tr>${cellsHtml(x, sc)}</tr>`).join('');
+			return `<tr class="sub"><td colspan="${cols.length}"><table class="subt"><thead><tr>${sh}</tr></thead><tbody>${sb}</tbody></table></td></tr>`;
+		}
+		return `<tr class="main">${cellsHtml(r, cols)}</tr>`;
+	}).join('');
+	const mainCount = rows.filter((r) => Array.isArray(r)).length;
+	const hasSub = mainCount !== rows.length;
 
 	const now = new Date();
 	const stamp = now.toLocaleDateString() + ' ' + now.toLocaleTimeString();
@@ -1187,6 +1198,11 @@ isoft_insights.printTable = function (opts) {
 			thead th { border-bottom:1.5px solid #1f2937; text-align:left; font-size:10px; background:#f3f4f6; }
 			th.num, td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
 			tbody tr:nth-child(even) td { background:#fafafa; }
+			tr.sub > td { background:#fff !important; padding:2px 7px 8px 26px; border-bottom:1px solid #e5e7eb; }
+			table.subt { margin-top:0; font-size:10px; color:#4b5563; }
+			table.subt th { background:none; border-bottom:1px solid #d1d5db; font-size:9px; padding:2px 6px; }
+			table.subt td { border-bottom:1px dotted #e5e7eb; padding:2px 6px; background:none !important; }
+			table.has-sub > tbody > tr.main > td { font-weight:600; }
 			.foot { margin-top:14px; font-size:9px; color:#9ca3af; text-align:right; }
 			thead { display:table-header-group; }
 			tr { page-break-inside:avoid; }
@@ -1197,8 +1213,8 @@ isoft_insights.printTable = function (opts) {
 				<div><div class="company">${esc(opts.company || '')}</div><div class="title">${esc(opts.title || '')}</div></div>
 				<div class="meta">${metaLines}${metaLines ? '<br>' : ''}Emitido: ${esc(stamp)}</div>
 			</div>
-			<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
-			<div class="foot">Isoft Insights · ${esc(opts.title || '')} · ${rows.length} linhas</div>
+			<table class="${hasSub ? 'has-sub' : ''}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
+			<div class="foot">Isoft Insights · ${esc(opts.title || '')} · ${mainCount} linhas</div>
 		</body></html>`;
 
 	const w = window.open('', '_blank');

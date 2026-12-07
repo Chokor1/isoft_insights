@@ -2002,7 +2002,8 @@ def _sales_activity_query(from_date, to_date, company, branch, customer, custome
                           group_by, search, column_filters, sort_col, sort_dir):
 	group_by = "item" if (group_by or "").lower() == "item" else "transaction"
 	conds, params = _sales_activity_filters(from_date, to_date, company, branch, customer, customer_group)
-	grouped = _sales_activity_grouped_sql(group_by, " AND ".join(conds))
+	base_where = " AND ".join(conds)
+	grouped = _sales_activity_grouped_sql(group_by, base_where)
 	outer = _sales_activity_outer_filters(group_by, search, column_filters, params)
 	outer_where = ("WHERE " + " AND ".join(outer)) if outer else ""
 
@@ -2011,7 +2012,10 @@ def _sales_activity_query(from_date, to_date, company, branch, customer, custome
 		order = "t.`{0}` {1}, t.`{2}` ASC".format(sort_col, direction, SALES_ACTIVITY_KEY[group_by])
 	else:
 		order = SALES_ACTIVITY_DEFAULT_ORDER[group_by]
-	return group_by, grouped, outer_where, order, params, bool(outer)
+	return frappe._dict(
+		group_by=group_by, base_where=base_where, grouped=grouped, outer_where=outer_where,
+		order=order, params=params, filtered=bool(outer),
+	)
 
 
 def _sales_activity_totals(group_by, grouped, outer_where, params):
@@ -2038,43 +2042,171 @@ def _sales_activity_totals(group_by, grouped, outer_where, params):
 	}
 
 
+def _sales_activity_rows(q, limit=None, offset=0):
+	sql = "SELECT t.* FROM ({grouped}) t {outer_where} ORDER BY {order}".format(**q)
+	if limit is not None:
+		sql += " LIMIT %d OFFSET %d" % (cint(limit), cint(offset))
+	return frappe.db.sql(sql, q.params, as_dict=True)
+
+
+# Detail lines under each grouped row: the items of an invoice, or the invoice lines of an item.
+# (fieldname, export label, type) -- the labels name the Excel columns when details are included.
+SALES_ACTIVITY_DETAIL_COLS = {
+	"transaction": [
+		("item_code", "Item Code", "text"), ("item_name", "Item Description", "text"),
+		("item_group", "Item Group", "text"), ("warehouse", "Warehouse", "text"),
+		("qty", "Line Qty", "num"), ("rate", "Line Rate", "money"), ("net_amount", "Line Net Amount", "money"),
+	],
+	"item": [
+		("invoice", "Invoice", "text"), ("posting_date", "Invoice Date", "text"),
+		("customer_name", "Invoice Customer", "text"), ("branch", "Branch", "text"),
+		("qty", "Line Qty", "num"), ("rate", "Line Rate", "money"), ("net_amount", "Line Net Amount", "money"),
+	],
+}
+# Parent text columns repeated on detail rows in Excel, so filtering a column keeps the lines.
+SALES_ACTIVITY_DETAIL_REPEAT = {
+	"transaction": ("invoice", "posting_date", "customer_name", "customer_group", "branch"),
+	"item": ("item_code", "item_name", "item_group"),
+}
+SALES_ACTIVITY_SCREEN_DETAIL = 25  # latest lines per item shown inline on screen
+_ITEM_GROUP_SQL = "COALESCE(NULLIF(sii.item_group, ''), 'Not Set')"
+
+
+def _sales_activity_row_key(group_by, row):
+	"""Key of a grouped row in the dict _sales_activity_details returns. Item rows are
+	grouped by code AND item group, so an item sold under two groups is two rows."""
+	if group_by == "item":
+		return (row.get("item_code"), row.get("item_group"))
+	return row.get("invoice")
+
+
+def _attach_details(group_by, rows, details):
+	for r in rows:
+		found = details.get(_sales_activity_row_key(group_by, r)) or {}
+		r["details"] = found.get("rows", [])
+		r["details_total"] = found.get("total", 0)
+
+
+def _sales_activity_details(group_by, base_where, params, keys=None, per_key_limit=None):
+	"""{row key: {"rows": [...], "total": n}} for the given invoices / item codes (None = every
+	one in the filters); row keys as _sales_activity_row_key builds them.
+
+	Transaction mode returns every item of each invoice (in idx order). Item mode returns the
+	newest invoice lines first, at most `per_key_limit` per item, with the full count in total.
+	"""
+	params = dict(params)
+	where = base_where
+	if keys is not None:
+		keys = [k for k in keys if k]
+		if not keys:
+			return {}
+		params["ii_keys"] = tuple(keys)
+		where += " AND {0} IN %(ii_keys)s".format("sii.parent" if group_by == "transaction" else "sii.item_code")
+
+	if group_by == "transaction":
+		rows = frappe.db.sql(
+			"""
+			SELECT
+				sii.parent AS parent_key,
+				sii.item_code AS item_code,
+				COALESCE(sii.item_name, sii.item_code) AS item_name,
+				COALESCE(NULLIF(sii.item_group, ''), 'Not Set') AS item_group,
+				sii.qty AS qty,
+				sii.base_net_rate AS rate,
+				sii.base_net_amount AS net_amount,
+				sii.warehouse AS warehouse
+			FROM `tabSales Invoice Item` sii
+			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
+			WHERE {where}
+			ORDER BY sii.parent, sii.idx
+			""".format(where=where),
+			params,
+			as_dict=True,
+		)
+	else:
+		line_sql = """
+			SELECT
+				sii.item_code AS parent_key,
+				{item_group} AS parent_group,
+				si.name AS invoice,
+				si.posting_date AS posting_date,
+				COALESCE(si.customer_name, si.customer) AS customer_name,
+				COALESCE(NULLIF(si.branch, ''), 'Not Set') AS branch,
+				sii.qty AS qty,
+				sii.base_net_rate AS rate,
+				sii.base_net_amount AS net_amount{window}
+			FROM `tabSales Invoice Item` sii
+			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
+			WHERE {where}
+		""".replace("{item_group}", _ITEM_GROUP_SQL)
+		if per_key_limit:
+			sql = """
+				SELECT * FROM ({lines}) x WHERE x.ii_rn <= {limit}
+				ORDER BY x.parent_key, x.parent_group, x.ii_rn
+			""".format(
+				lines=line_sql.format(where=where, window=""",
+				ROW_NUMBER() OVER (PARTITION BY sii.item_code, {g}
+					ORDER BY si.posting_date DESC, si.name DESC, sii.idx) AS ii_rn,
+				COUNT(*) OVER (PARTITION BY sii.item_code, {g}) AS ii_cnt""".format(g=_ITEM_GROUP_SQL)),
+				limit=cint(per_key_limit),
+			)
+		else:
+			sql = line_sql.format(where=where, window="") + \
+				" ORDER BY sii.item_code, si.posting_date DESC, si.name DESC, sii.idx"
+		rows = frappe.db.sql(sql, params, as_dict=True)
+
+	out = {}
+	for r in rows:
+		key = r.pop("parent_key")
+		if group_by == "item":
+			key = (key, r.pop("parent_group"))
+		count = r.pop("ii_cnt", None)
+		r.pop("ii_rn", None)
+		bucket = out.setdefault(key, {"rows": [], "total": 0})
+		bucket["rows"].append(r)
+		bucket["total"] = cint(count) if count is not None else len(bucket["rows"])
+	return out
+
+
 @frappe.whitelist()
 def get_sales_activity(from_date=None, to_date=None, company=None, branch=None,
                        customer=None, customer_group=None, group_by=None,
                        search=None, column_filters=None, sort_col=None, sort_dir=None,
-                       start=0, page_length=100, with_kpis=1):
+                       start=0, page_length=100, with_kpis=1, with_details=0):
 	"""One page of sales rows grouped by transaction (invoice) or by item.
 
 	`totals` cover every row matching search + column filters (the table footer);
-	`kpis` cover every row matching the top filters only (the KPI cards).
+	`kpis` cover every row matching the top filters only (the KPI cards);
+	with_details=1 adds each row's lines as row.details (+ row.details_total).
 	"""
 	_assert_access()
 	currency = _company_currency(company)
-	group_by, grouped, outer_where, order, params, filtered = _sales_activity_query(
+	q = _sales_activity_query(
 		from_date, to_date, company, branch, customer, customer_group,
 		group_by, search, column_filters, sort_col, sort_dir,
 	)
 	page_length = min(max(cint(page_length) or 100, 1), SALES_ACTIVITY_PAGE_MAX)
 	start = max(cint(start), 0)
 
-	totals = _sales_activity_totals(group_by, grouped, outer_where, params)
+	totals = _sales_activity_totals(q.group_by, q.grouped, q.outer_where, q.params)
 	if start >= totals["count"] and totals["count"]:
 		start = ((totals["count"] - 1) // page_length) * page_length
 
-	rows = frappe.db.sql(
-		"SELECT t.* FROM ({grouped}) t {outer_where} ORDER BY {order} LIMIT {limit} OFFSET {offset}".format(
-			grouped=grouped, outer_where=outer_where, order=order, limit=page_length, offset=start,
-		),
-		params,
-		as_dict=True,
-	)
+	rows = _sales_activity_rows(q, limit=page_length, offset=start)
 
 	kpis = None
 	if cint(with_kpis):
-		kpis = _sales_activity_totals(group_by, grouped, "", params) if filtered else totals
+		kpis = _sales_activity_totals(q.group_by, q.grouped, "", q.params) if q.filtered else totals
+
+	if cint(with_details):
+		key = SALES_ACTIVITY_KEY[q.group_by]
+		_attach_details(q.group_by, rows, _sales_activity_details(
+			q.group_by, q.base_where, q.params, keys=list({r.get(key) for r in rows}),
+			per_key_limit=SALES_ACTIVITY_SCREEN_DETAIL if q.group_by == "item" else None,
+		))
 
 	return {
-		"currency": currency, "group_by": group_by, "rows": rows,
+		"currency": currency, "group_by": q.group_by, "rows": rows,
 		"totals": totals, "kpis": kpis,
 		"start": start, "page_length": page_length,
 		# kept for older clients
@@ -2085,131 +2217,110 @@ def get_sales_activity(from_date=None, to_date=None, company=None, branch=None,
 @frappe.whitelist()
 def get_sales_activity_all(from_date=None, to_date=None, company=None, branch=None,
                            customer=None, customer_group=None, group_by=None,
-                           search=None, column_filters=None, sort_col=None, sort_dir=None):
-	"""Every filtered row (for Print), refused past SALES_ACTIVITY_PRINT_MAX rows."""
+                           search=None, column_filters=None, sort_col=None, sort_dir=None,
+                           with_details=0):
+	"""Every filtered row (for Print), refused past SALES_ACTIVITY_PRINT_MAX printed lines
+	(grouped rows plus, with_details=1, their detail lines)."""
 	_assert_access()
-	group_by, grouped, outer_where, order, params, _filtered = _sales_activity_query(
+	q = _sales_activity_query(
 		from_date, to_date, company, branch, customer, customer_group,
 		group_by, search, column_filters, sort_col, sort_dir,
 	)
-	rows = frappe.db.sql(
-		"SELECT t.* FROM ({grouped}) t {outer_where} ORDER BY {order} LIMIT {limit}".format(
-			grouped=grouped, outer_where=outer_where, order=order, limit=SALES_ACTIVITY_PRINT_MAX + 1,
-		),
-		params,
-		as_dict=True,
-	)
+	too_many = {"too_many": 1, "max": SALES_ACTIVITY_PRINT_MAX, "rows": []}
+	rows = _sales_activity_rows(q, limit=SALES_ACTIVITY_PRINT_MAX + 1)
 	if len(rows) > SALES_ACTIVITY_PRINT_MAX:
-		return {"too_many": 1, "max": SALES_ACTIVITY_PRINT_MAX, "rows": []}
+		return too_many
+
+	if cint(with_details):
+		key = SALES_ACTIVITY_KEY[q.group_by]
+		_attach_details(q.group_by, rows, _sales_activity_details(
+			q.group_by, q.base_where, q.params, keys=list({r.get(key) for r in rows})))
+		if len(rows) + sum(len(r["details"]) for r in rows) > SALES_ACTIVITY_PRINT_MAX:
+			return too_many
 	return {"too_many": 0, "max": SALES_ACTIVITY_PRINT_MAX, "rows": rows}
 
 
 @frappe.whitelist()
 def export_sales_activity_xlsx(columns, from_date=None, to_date=None, company=None, branch=None,
                                customer=None, customer_group=None, group_by=None,
-                               search=None, column_filters=None, sort_col=None, sort_dir=None):
+                               search=None, column_filters=None, sort_col=None, sort_dir=None,
+                               with_details=0):
 	"""Excel of every filtered row, built here so the browser never holds the full set.
 
 	`columns` is the [{id, label}] list the page shows (ids are checked against the whitelist).
+	With with_details=1 each row is followed by its detail lines: a "Row" column tells them
+	apart, the detail fields get their own columns, and the parent's numbers stay blank on
+	detail lines so summing a column never double counts.
 	"""
 	_assert_access()
-	group_by, grouped, outer_where, order, params, _filtered = _sales_activity_query(
+	q = _sales_activity_query(
 		from_date, to_date, company, branch, customer, customer_group,
 		group_by, search, column_filters, sort_col, sort_dir,
 	)
 	if isinstance(columns, str):
 		columns = frappe.parse_json(columns)
-	allowed = SALES_ACTIVITY_COLS[group_by]
+	allowed = SALES_ACTIVITY_COLS[q.group_by]
 	columns = [c for c in (columns or []) if c.get("id") in allowed]
 	if not columns:
 		frappe.throw(_("No columns to export."))
 
-	rows = frappe.db.sql(
-		"SELECT t.* FROM ({grouped}) t {outer_where} ORDER BY {order}".format(
-			grouped=grouped, outer_where=outer_where, order=order,
-		),
-		params,
-		as_dict=True,
-	)
+	def cell(value, ctype):
+		return flt(value) if ctype != "text" else ("" if value is None else str(value))
+
+	rows = _sales_activity_rows(q)
+	header = [c.get("label") or c["id"] for c in columns]
+	title = "Sales by Item" if q.group_by == "item" else "Sales by Transaction"
+
+	if not cint(with_details):
+		data = [[cell(r.get(c["id"]), allowed[c["id"]]) for c in columns] for r in rows]
+		return export_table_xlsx(title, header, data)
+
+	# Every detail line in the filters (one query), kept only for the exported rows.
+	details = _sales_activity_details(q.group_by, q.base_where, q.params)
+	dcols = SALES_ACTIVITY_DETAIL_COLS[q.group_by]
+	repeat = SALES_ACTIVITY_DETAIL_REPEAT[q.group_by]
+	parent_kind, line_kind = ("Item", "Invoice line") if q.group_by == "item" else ("Invoice", "Item")
+	blank_detail = [""] * len(dcols)
+
 	data = []
 	for r in rows:
-		line = []
-		for c in columns:
-			v = r.get(c["id"])
-			line.append(flt(v) if allowed[c["id"]] != "text" else ("" if v is None else str(v)))
-		data.append(line)
-	title = "Sales by Item" if group_by == "item" else "Sales by Transaction"
-	return export_table_xlsx(title, [c.get("label") or c["id"] for c in columns], data)
+		data.append([parent_kind] + [cell(r.get(c["id"]), allowed[c["id"]]) for c in columns] + blank_detail)
+		for d in (details.get(_sales_activity_row_key(q.group_by, r)) or {}).get("rows", []):
+			parent_part = [
+				cell(r.get(c["id"]), "text") if c["id"] in repeat else ""
+				for c in columns
+			]
+			data.append([line_kind] + parent_part + [cell(d.get(f), t) for f, _l, t in dcols])
+	title += " with " + ("Transactions" if q.group_by == "item" else "Items")
+	return export_table_xlsx(title, ["Row"] + header + [l for _f, l, _t in dcols], data)
 
 
 @frappe.whitelist()
 def get_sales_activity_detail(group_by, key, from_date=None, to_date=None, company=None,
-                              branch=None, customer=None, customer_group=None):
+                              branch=None, customer=None, customer_group=None, item_group=None):
 	"""Drill-down: items of an invoice, or transactions for an item (newest first, capped)."""
 	_assert_access()
-	group_by = (group_by or "transaction").lower()
+	group_by = "item" if (group_by or "").lower() == "item" else "transaction"
 	currency = _company_currency(company)
-	total = None
-
 	if group_by == "item":
 		conds, params = _sales_activity_filters(from_date, to_date, company, branch, customer, customer_group)
-		conds.append("sii.item_code = %(item_code)s")
-		params["item_code"] = key
 		where = " AND ".join(conds)
-		total = frappe.db.sql(
-			"""
-			SELECT COUNT(*) FROM `tabSales Invoice Item` sii
-			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
-			WHERE {where}
-			""".format(where=where),
-			params,
-		)[0][0]
-		rows = frappe.db.sql(
-			"""
-			SELECT
-				si.name AS invoice,
-				si.posting_date AS posting_date,
-				COALESCE(si.customer_name, si.customer) AS customer_name,
-				COALESCE(NULLIF(si.branch, ''), 'Not Set') AS branch,
-				sii.qty AS qty,
-				sii.base_net_rate AS rate,
-				sii.base_net_amount AS net_amount
-			FROM `tabSales Invoice Item` sii
-			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
-			WHERE {where}
-			ORDER BY si.posting_date DESC, si.name DESC
-			LIMIT {limit}
-			""".format(where=where, limit=SALES_ACTIVITY_DETAIL_MAX),
-			params,
-			as_dict=True,
-		)
 	else:
-		rows = frappe.db.sql(
-			"""
-			SELECT
-				sii.item_code AS item_code,
-				COALESCE(sii.item_name, sii.item_code) AS item_name,
-				COALESCE(NULLIF(sii.item_group, ''), 'Not Set') AS item_group,
-				sii.qty AS qty,
-				sii.base_net_rate AS rate,
-				sii.base_net_amount AS net_amount,
-				sii.warehouse AS warehouse
-			FROM `tabSales Invoice Item` sii
-			WHERE sii.parent = %(invoice)s
-			ORDER BY sii.idx
-			""",
-			{"invoice": key},
-			as_dict=True,
-		)
-
-	return {"currency": currency, "group_by": group_by, "rows": rows,
-	        "total": total if total is not None else len(rows)}
+		# an invoice's items regardless of the report filters
+		where, params = "1=1", {}
+	details = _sales_activity_details(
+		group_by, where, params, keys=[key],
+		per_key_limit=SALES_ACTIVITY_DETAIL_MAX if group_by == "item" else None,
+	)
+	if group_by == "item":
+		# item_group given -> that row only; older clients send just the code -> first group found
+		found = details.get((key, item_group)) if item_group else next(iter(details.values()), None)
+	else:
+		found = details.get(key)
+	found = found or {"rows": [], "total": 0}
+	return {"currency": currency, "group_by": group_by, "rows": found["rows"], "total": found["total"]}
 
 
-# --------------------------------------------------------------------------- #
-# Generic Excel export — takes the rows already displayed (so the user's filters
-# and sorting are preserved) and returns a base64 .xlsx for the browser to save.
-# --------------------------------------------------------------------------- #
 @frappe.whitelist()
 def export_table_xlsx(title, columns, rows):
 	"""Build an .xlsx from a header list + row matrix. Returns {filename, content(b64)}."""

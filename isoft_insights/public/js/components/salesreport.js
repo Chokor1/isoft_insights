@@ -9,6 +9,22 @@ frappe.provide('isoft_insights.views');
 
 const PAGE_SIZES = [50, 100, 250, 500];
 const PRINT_MAX = 5000;  // mirrors SALES_ACTIVITY_PRINT_MAX in utils.py
+const DETAIL_MAX = 500;  // mirrors SALES_ACTIVITY_DETAIL_MAX (one row's drill-down)
+// Lines under each row in Print (Excel takes its labels from SALES_ACTIVITY_DETAIL_COLS).
+const DETAIL_COLS = {
+	transaction: [
+		{ id: 'item_code', label: 'Item', type: 'text' }, { id: 'item_name', label: 'Description', type: 'text' },
+		{ id: 'item_group', label: 'Item Group', type: 'text' }, { id: 'warehouse', label: 'Warehouse', type: 'text' },
+		{ id: 'qty', label: 'Qty', type: 'num' }, { id: 'rate', label: 'Rate', type: 'money' },
+		{ id: 'net_amount', label: 'Net Amount', type: 'money' }
+	],
+	item: [
+		{ id: 'invoice', label: 'Invoice', type: 'text' }, { id: 'posting_date', label: 'Date', type: 'text' },
+		{ id: 'customer_name', label: 'Customer', type: 'text' }, { id: 'branch', label: 'Branch', type: 'text' },
+		{ id: 'qty', label: 'Qty', type: 'num' }, { id: 'rate', label: 'Rate', type: 'money' },
+		{ id: 'net_amount', label: 'Net Amount', type: 'money' }
+	]
+};
 
 isoft_insights.util = isoft_insights.util || {
 	esc: (s) => frappe.utils.escape_html(s == null ? '' : String(s)),
@@ -20,7 +36,8 @@ isoft_insights.views.salesreport = function (ctx) {
 	const st = ctx.state.salesreport = ctx.state.salesreport || {
 		from: startOfYear(), to: frappe.datetime.get_today(),
 		branch: '', customer: '', customer_group: '', group_by: 'transaction',
-		search: '', colf: {}, sort: { col: null, dir: 'desc' }, start: 0, page_length: 100
+		search: '', colf: {}, sort: { col: null, dir: 'desc' }, start: 0, page_length: 100,
+		with_details: false
 	};
 	st.colf = st.colf || {};
 	st.sort = st.sort || { col: null, dir: 'desc' };
@@ -87,6 +104,9 @@ isoft_insights.views.salesreport = function (ctx) {
 		return Object.assign({}, m, { cols: m.cols.filter((c) => c.id !== hide) });
 	};
 
+	// The checkbox follows the view: invoices expand to items, items to transactions.
+	function detailsLabel() { return st.group_by === 'item' ? 'Include transactions' : 'Include items'; }
+
 	let lastRows = [];     // the current page only
 	let lastTotals = {};   // over every row matching search + column filters
 	let reqSeq = 0;        // only the newest request may paint
@@ -114,6 +134,10 @@ isoft_insights.views.salesreport = function (ctx) {
 					<option value="transaction" ${st.group_by === 'transaction' ? 'selected' : ''}>By Transaction</option>
 					<option value="item" ${st.group_by === 'item' ? 'selected' : ''}>By Item</option>
 				</select>
+				<label class="sr-check" title="Show the lines under every row, and include them in Excel and Print">
+					<input type="checkbox" id="sr-details" ${st.with_details ? 'checked' : ''}>
+					<span id="sr-details-label">${detailsLabel()}</span>
+				</label>
 				<button class="btn btn-default ii-refresh" id="sr-reload" title="Refresh"><i class="fa fa-refresh"></i></button>
 				<button class="btn btn-default ii-refresh" id="sr-xlsx" title="Export to Excel"><i class="fa fa-file-excel-o"></i></button>
 				<button class="btn btn-default ii-refresh" id="sr-print" title="Print / Save as PDF"><i class="fa fa-print"></i></button>
@@ -170,7 +194,8 @@ isoft_insights.views.salesreport = function (ctx) {
 			group_by: st.group_by,
 			search: (st.search || '').trim() || null,
 			column_filters: Object.keys(colf).length ? JSON.stringify(colf) : null,
-			sort_col: st.sort.col || null, sort_dir: st.sort.dir || null
+			sort_col: st.sort.col || null, sort_dir: st.sort.dir || null,
+			with_details: st.with_details ? 1 : 0
 		};
 	};
 
@@ -226,7 +251,11 @@ isoft_insights.views.salesreport = function (ctx) {
 				if (i === 0) return `<td><i class="fa fa-chevron-right ii-caret"></i><b>${esc(c.get(r))}</b></td>`;
 				return cellHtml(c, r);
 			}).join('');
-			return `<tr class="ii-sr-row" data-key="${esc(m.keyOf(r))}">${cells}</tr>`;
+			const grp = st.group_by === 'item' ? ` data-group="${esc(r.item_group || '')}"` : '';
+			const row = `<tr class="ii-sr-row${st.with_details ? ' open' : ''}" data-key="${esc(m.keyOf(r))}"${grp}>${cells}</tr>`;
+			if (!st.with_details) return row;
+			const detail = detailHtml({ rows: r.details || [], total: r.details_total }, r);
+			return row + `<tr class="ii-detail-row"><td colspan="${m.cols.length}">${detail}</td></tr>`;
 		}).join(''));
 
 		// Footer = totals over every filtered row (all pages), worked out on the server.
@@ -278,7 +307,7 @@ isoft_insights.views.salesreport = function (ctx) {
 	};
 
 	// ---- drill-down ----
-	const detailHtml = (data) => {
+	const detailHtml = (data, parent) => {
 		const rows = (data && data.rows) || [];
 		if (!rows.length) return '<div style="color:var(--ii-muted);font-size:12px;">No detail.</div>';
 		if (st.group_by === 'item') {
@@ -293,9 +322,13 @@ isoft_insights.views.salesreport = function (ctx) {
 					<td class="ii-num">${ctx.money(d.net_amount)}</td>
 				</tr>`).join('');
 			const total = cint(data.total);
-			const capped = total > rows.length
-				? `<div class="sr-capnote">Showing the latest ${ctx.number(rows.length)} of ${ctx.number(total)} transactions — narrow the dates or filters to see older ones.</div>`
-				: '';
+			let capped = '';
+			if (total > rows.length) {
+				const more = parent && rows.length < DETAIL_MAX
+					? ` <a class="sr-load-more" data-key="${esc(parent.item_code)}" data-group="${esc(parent.item_group || '')}">Show up to ${ctx.number(Math.min(total, DETAIL_MAX))}</a>`
+					: ' Narrow the dates or filters to see older ones.';
+				capped = `<div class="sr-capnote">Showing the latest ${ctx.number(rows.length)} of ${ctx.number(total)} transactions.${more}</div>`;
+			}
 			return `<table class="ii-subtable">
 				<thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Branch</th>
 					<th class="ii-num">Qty</th><th class="ii-num">Rate</th><th class="ii-num">Net Amount</th></tr></thead>
@@ -328,18 +361,31 @@ isoft_insights.views.salesreport = function (ctx) {
 		const m = mode();
 		const $next = $row.next('.ii-detail-row');
 		if ($next.length) { $next.remove(); $row.removeClass('open'); return; }
-		ctx.$content.find('.ii-detail-row').remove();
-		ctx.$content.find('.ii-sr-row').removeClass('open');
+		if (!st.with_details) {  // accordion: one open row at a time
+			ctx.$content.find('.ii-detail-row').remove();
+			ctx.$content.find('.ii-sr-row').removeClass('open');
+		}
 		$row.addClass('open');
-		const $detail = $(`<tr class="ii-detail-row"><td colspan="${m.cols.length}"><div class="ii-loading" style="padding:18px"><i class="fa fa-spinner fa-spin"></i> Loading…</div></td></tr>`);
+		const $detail = $(`<tr class="ii-detail-row"><td colspan="${m.cols.length}"></td></tr>`);
 		$row.after($detail);
+		loadDetail($detail.find('td'), $row.attr('data-key'), $row.attr('data-group'));
+	});
+
+	// One row's full drill-down (items mode: up to DETAIL_MAX latest lines).
+	function loadDetail($td, key, group) {
+		$td.html('<div class="ii-loading" style="padding:18px"><i class="fa fa-spinner fa-spin"></i> Loading…</div>');
 		ctx.api('get_sales_activity_detail', {
-			group_by: st.group_by, key: $row.data('key'),
+			group_by: st.group_by, key: key, item_group: group || null,
 			from_date: st.from || null, to_date: st.to || null,
 			company: ctx.app.filters().company, branch: st.branch || null,
 			customer: st.customer || null, customer_group: st.customer_group || null
-		}).then((data) => $detail.find('td').html(detailHtml(data)))
-			.catch(() => $detail.find('td').html('<div style="color:var(--ii-muted)">Could not load detail.</div>'));
+		}).then((data) => $td.html(detailHtml(data)))
+			.catch(() => $td.html('<div style="color:var(--ii-muted)">Could not load detail.</div>'));
+	}
+
+	ctx.$content.off('click', '.sr-load-more').on('click', '.sr-load-more', function (e) {
+		e.stopPropagation();
+		loadDetail($(this).closest('td'), $(this).attr('data-key'), $(this).attr('data-group'));
 	});
 
 	ctx.$content.off('click', '.ii-sortable').on('click', '.ii-sortable', function () {
@@ -411,13 +457,20 @@ isoft_insights.views.salesreport = function (ctx) {
 	ctx.$content.find('#sr-branch').on('change', function () { st.branch = $(this).val(); load(); });
 	ctx.$content.find('#sr-cgroup').on('change', function () { st.customer_group = $(this).val(); load(); });
 	ctx.$content.find('#sr-groupby').on('change', function () {
-		st.group_by = $(this).val(); st.colf = {}; st.sort = { col: null, dir: 'desc' }; load();
+		st.group_by = $(this).val(); st.colf = {}; st.sort = { col: null, dir: 'desc' };
+		ctx.$content.find('#sr-details-label').text(detailsLabel());
+		load();
+	});
+	ctx.$content.find('#sr-details').on('change', function () {
+		st.with_details = $(this).is(':checked');
+		fetchPage(false);
 	});
 	ctx.$content.find('#sr-reload').on('click', load);
 	ctx.$content.find('#sr-search').on('input', function () { st.search = $(this).val(); debouncedFetch(); });
 
-	// ---- export / print (uses the rows currently displayed, i.e. filtered + sorted) ----
-	const reportTitle = () => (st.group_by === 'item' ? 'Sales by Item' : 'Sales by Transaction');
+	// ---- export / print: every filtered row in the on-screen order; lines too when ticked ----
+	const reportTitle = () => (st.group_by === 'item' ? 'Sales by Item' : 'Sales by Transaction')
+		+ (st.with_details ? (st.group_by === 'item' ? ' with Transactions' : ' with Items') : '');
 	const metaLines = () => {
 		const l = [`Período: ${st.from || '—'} → ${st.to || '—'}`];
 		if (st.branch) l.push(`Branch: ${st.branch}`);
@@ -448,6 +501,7 @@ isoft_insights.views.salesreport = function (ctx) {
 				[ctx.number(total), ctx.number(PRINT_MAX)]));
 			return;
 		}
+		const linesNote = st.with_details ? __(' rows and lines together') : ' rows';
 		frappe.call({
 			method: isoft_insights.METHOD + 'get_sales_activity_all',
 			args: queryArgs(),
@@ -455,7 +509,11 @@ isoft_insights.views.salesreport = function (ctx) {
 		}).then((r) => {
 			const res = r.message || {};
 			if (res.too_many) {
-				frappe.msgprint(__('Too many rows to print (limit {0}). Narrow the filters or use Export to Excel.', [ctx.number(res.max)]));
+				frappe.msgprint(st.with_details
+					? __('Too much to print: the limit is {0}{1}. Narrow the filters, untick "{2}", or use Export to Excel.',
+						[ctx.number(res.max), linesNote, detailsLabel()])
+					: __('Too much to print: the limit is {0}{1}. Narrow the filters or use Export to Excel.',
+						[ctx.number(res.max), linesNote]));
 				return;
 			}
 			printRows(res.rows || []);
@@ -464,12 +522,18 @@ isoft_insights.views.salesreport = function (ctx) {
 
 	const printRows = (rows) => {
 		const m = mode();
-		const data = rows.map((r) => m.cols.map((c) => {
-			const v = c.get(r);
-			if (c.type === 'money') return ctx.money(v);
-			if (c.type === 'num') return ctx.number(v);
-			return v == null ? '' : String(v);
-		}));
+		const fmt = (v, type) => type === 'money' ? ctx.money(v) : type === 'num' ? ctx.number(v) : (v == null ? '' : String(v));
+		const dcols = DETAIL_COLS[st.group_by];
+		const data = [];
+		rows.forEach((r) => {
+			data.push(m.cols.map((c) => fmt(c.get(r), c.type)));
+			if (st.with_details && (r.details || []).length) {
+				data.push({ sub: {
+					columns: dcols.map((d) => ({ label: d.label, num: d.type !== 'text' })),
+					rows: r.details.map((d) => dcols.map((dc) => fmt(d[dc.id], dc.type)))
+				} });
+			}
+		});
 		// Totals row
 		const totals = m.cols.map((c, i) => {
 			if (i === 0) return `Total (${rows.length})`;
@@ -524,6 +588,9 @@ function injectStyles() {
 		.sr-pg-size { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 500; }
 		.sr-pg-size select { width: 72px !important; min-width: 0 !important; height: 28px; padding: 2px 6px; }
 		.sr-capnote { margin-top: 6px; font-size: 12px; color: var(--ii-muted); }
+		.sr-capnote .sr-load-more { cursor: pointer; font-weight: 600; margin-left: 4px; }
+		.sr-check { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 500; cursor: pointer; white-space: nowrap; }
+		.sr-check input { margin: 0; }
 	</style>`);
 }
 })();
