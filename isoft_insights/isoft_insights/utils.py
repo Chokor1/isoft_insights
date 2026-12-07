@@ -1865,19 +1865,43 @@ def get_customer_groups():
 	return frappe.get_all("Customer Group", filters={"is_group": 0}, order_by="name", pluck="name")
 
 
-@frappe.whitelist()
-def get_sales_activity(from_date=None, to_date=None, company=None, branch=None,
-                       customer=None, customer_group=None, group_by=None):
-	"""Sales rows grouped by transaction (invoice) or by item."""
-	_assert_access()
-	group_by = (group_by or "transaction").lower()
-	currency = _company_currency(company)
-	conds, params = _sales_activity_filters(from_date, to_date, company, branch, customer, customer_group)
-	where = " AND ".join(conds)
+# Grouped row sets the report pages through. Each mode is one grouped SELECT;
+# search, column filters, sorting, paging and totals are applied on top of it
+# in SQL, so the browser only ever receives one page of rows.
+SALES_ACTIVITY_PAGE_MAX = 500
+SALES_ACTIVITY_PRINT_MAX = 5000
+SALES_ACTIVITY_DETAIL_MAX = 500
 
+# column id -> type ("text" | "num" | "money"); also the sort/filter whitelist.
+SALES_ACTIVITY_COLS = {
+	"transaction": {
+		"invoice": "text", "posting_date": "text", "customer_name": "text",
+		"customer_group": "text", "branch": "text",
+		"qty": "num", "net_amount": "money", "grand_total": "money",
+	},
+	"item": {
+		"item_code": "text", "item_name": "text", "item_group": "text",
+		"last_date": "text", "customers": "text",
+		"invoice_count": "num", "qty": "num", "net_amount": "money",
+	},
+}
+SALES_ACTIVITY_SEARCH = {
+	"transaction": ("invoice", "customer_name"),
+	"item": ("item_code", "item_name"),
+}
+SALES_ACTIVITY_DEFAULT_ORDER = {
+	"transaction": "t.posting_date DESC, t.invoice DESC",
+	"item": "t.net_amount DESC, t.item_code ASC",
+}
+SALES_ACTIVITY_KEY = {"transaction": "invoice", "item": "item_code"}
+
+_NUM_OP = re.compile(r"^(>=|<=|>|<|=)?\s*(-?[\d.,]+)$")
+_NUM_RANGE = re.compile(r"^(-?[\d.,]+)\s*-\s*(-?[\d.,]+)$")
+
+
+def _sales_activity_grouped_sql(group_by, where):
 	if group_by == "item":
-		rows = frappe.db.sql(
-			"""
+		return """
 			SELECT
 				sii.item_code AS item_code,
 				MAX(COALESCE(sii.item_name, sii.item_code)) AS item_name,
@@ -1893,58 +1917,253 @@ def get_sales_activity(from_date=None, to_date=None, company=None, branch=None,
 			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
 			WHERE {where}
 			GROUP BY sii.item_code, COALESCE(NULLIF(sii.item_group, ''), 'Not Set')
-			ORDER BY net_amount DESC
-			""".format(where=where),
-			params,
-			as_dict=True,
-		)
-	else:
-		rows = frappe.db.sql(
-			"""
-			SELECT
-				si.name AS invoice,
-				si.posting_date AS posting_date,
-				si.customer AS customer,
-				COALESCE(si.customer_name, si.customer) AS customer_name,
-				COALESCE(NULLIF(si.customer_group, ''), 'Not Set') AS customer_group,
-				COALESCE(NULLIF(si.branch, ''), 'Not Set') AS branch,
-				si.status AS status,
-				si.is_return AS is_return,
-				COALESCE(SUM(sii.qty), 0) AS qty,
-				COALESCE(SUM(sii.base_net_amount), 0) AS net_amount,
-				MAX(si.base_grand_total) AS grand_total,
-				COUNT(sii.name) AS item_count
-			FROM `tabSales Invoice` si
-			INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
-			WHERE {where}
-			GROUP BY si.name
-			ORDER BY si.posting_date DESC, si.name DESC
-			""".format(where=where),
-			params,
-			as_dict=True,
-		)
+		""".format(where=where)
+	return """
+		SELECT
+			si.name AS invoice,
+			si.posting_date AS posting_date,
+			si.customer AS customer,
+			COALESCE(si.customer_name, si.customer) AS customer_name,
+			COALESCE(NULLIF(si.customer_group, ''), 'Not Set') AS customer_group,
+			COALESCE(NULLIF(si.branch, ''), 'Not Set') AS branch,
+			si.status AS status,
+			si.is_return AS is_return,
+			COALESCE(SUM(sii.qty), 0) AS qty,
+			COALESCE(SUM(sii.base_net_amount), 0) AS net_amount,
+			MAX(si.base_grand_total) AS grand_total,
+			COUNT(sii.name) AS item_count
+		FROM `tabSales Invoice` si
+		INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
+		WHERE {where}
+		GROUP BY si.name
+	""".format(where=where)
 
-	totals = {
-		"qty": sum(flt(r.get("qty")) for r in rows),
-		"net_amount": sum(flt(r.get("net_amount")) for r in rows),
-		"grand_total": sum(flt(r.get("grand_total")) for r in rows) if group_by != "item" else None,
-		"count": len(rows),
+
+def _like_escape(value):
+	return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _num_filter(raw):
+	"""'>100', '<=5', '=3', '7' -> (op, n); '100-200' -> ("range", (a, b)); else None."""
+	s = (raw or "").strip()
+	if not s:
+		return None
+	num = lambda x: flt(re.sub(r"[, ]", "", x))
+	m = _NUM_OP.match(s)
+	if m:
+		return m.group(1) or "=", num(m.group(2))
+	m = _NUM_RANGE.match(s)
+	if m:
+		return "range", (num(m.group(1)), num(m.group(2)))
+	return None
+
+
+def _sales_activity_outer_filters(group_by, search, column_filters, params):
+	"""WHERE conditions on the grouped rows (alias t) for search + per-column filters."""
+	cols = SALES_ACTIVITY_COLS[group_by]
+	conds = []
+	term = (search or "").strip()
+	if term:
+		params["ii_search"] = "%" + _like_escape(term) + "%"
+		conds.append("(" + " OR ".join(
+			"COALESCE(t.`{0}`, '') LIKE %(ii_search)s".format(c) for c in SALES_ACTIVITY_SEARCH[group_by]
+		) + ")")
+
+	if isinstance(column_filters, str):
+		column_filters = frappe.parse_json(column_filters) if column_filters.strip() else {}
+	for i, (col, raw) in enumerate((column_filters or {}).items()):
+		ctype = cols.get(col)
+		raw = (str(raw) if raw is not None else "").strip()
+		if not ctype or not raw:
+			continue
+		p = "ii_cf%d" % i
+		if ctype == "text":
+			params[p] = "%" + _like_escape(raw) + "%"
+			conds.append("CAST(COALESCE(t.`{0}`, '') AS CHAR) LIKE %({1})s".format(col, p))
+			continue
+		parsed = _num_filter(raw)
+		if not parsed:
+			continue  # unparseable numeric filter is ignored, same as before
+		op, value = parsed
+		col_sql = "t.`%s`" % col
+		if op == "range":
+			params[p + "_a"], params[p + "_b"] = value
+			conds.append("{0} BETWEEN %({1}_a)s AND %({1}_b)s".format(col_sql, p))
+		elif op == "=":
+			params[p] = value
+			conds.append("ABS({0} - %({1})s) < 0.005".format(col_sql, p))
+		else:
+			params[p] = value
+			conds.append("{0} {1} %({2})s".format(col_sql, op, p))
+	return conds
+
+
+def _sales_activity_query(from_date, to_date, company, branch, customer, customer_group,
+                          group_by, search, column_filters, sort_col, sort_dir):
+	group_by = "item" if (group_by or "").lower() == "item" else "transaction"
+	conds, params = _sales_activity_filters(from_date, to_date, company, branch, customer, customer_group)
+	grouped = _sales_activity_grouped_sql(group_by, " AND ".join(conds))
+	outer = _sales_activity_outer_filters(group_by, search, column_filters, params)
+	outer_where = ("WHERE " + " AND ".join(outer)) if outer else ""
+
+	if sort_col in SALES_ACTIVITY_COLS[group_by]:
+		direction = "ASC" if (sort_dir or "").lower() == "asc" else "DESC"
+		order = "t.`{0}` {1}, t.`{2}` ASC".format(sort_col, direction, SALES_ACTIVITY_KEY[group_by])
+	else:
+		order = SALES_ACTIVITY_DEFAULT_ORDER[group_by]
+	return group_by, grouped, outer_where, order, params, bool(outer)
+
+
+def _sales_activity_totals(group_by, grouped, outer_where, params):
+	row = frappe.db.sql(
+		"""
+		SELECT COUNT(*) AS cnt, COALESCE(SUM(t.qty), 0) AS qty,
+			COALESCE(SUM(t.net_amount), 0) AS net_amount,
+			{gt} AS grand_total, {ic} AS invoice_count
+		FROM ({grouped}) t {outer_where}
+		""".format(
+			grouped=grouped, outer_where=outer_where,
+			gt="COALESCE(SUM(t.grand_total), 0)" if group_by == "transaction" else "NULL",
+			ic="COALESCE(SUM(t.invoice_count), 0)" if group_by == "item" else "NULL",
+		),
+		params,
+		as_dict=True,
+	)[0]
+	return {
+		"qty": flt(row.qty),
+		"net_amount": flt(row.net_amount),
+		"grand_total": flt(row.grand_total) if group_by == "transaction" else None,
+		"invoice_count": cint(row.invoice_count) if group_by == "item" else None,
+		"count": cint(row.cnt),
 	}
-	return {"currency": currency, "group_by": group_by, "rows": rows, "totals": totals}
+
+
+@frappe.whitelist()
+def get_sales_activity(from_date=None, to_date=None, company=None, branch=None,
+                       customer=None, customer_group=None, group_by=None,
+                       search=None, column_filters=None, sort_col=None, sort_dir=None,
+                       start=0, page_length=100, with_kpis=1):
+	"""One page of sales rows grouped by transaction (invoice) or by item.
+
+	`totals` cover every row matching search + column filters (the table footer);
+	`kpis` cover every row matching the top filters only (the KPI cards).
+	"""
+	_assert_access()
+	currency = _company_currency(company)
+	group_by, grouped, outer_where, order, params, filtered = _sales_activity_query(
+		from_date, to_date, company, branch, customer, customer_group,
+		group_by, search, column_filters, sort_col, sort_dir,
+	)
+	page_length = min(max(cint(page_length) or 100, 1), SALES_ACTIVITY_PAGE_MAX)
+	start = max(cint(start), 0)
+
+	totals = _sales_activity_totals(group_by, grouped, outer_where, params)
+	if start >= totals["count"] and totals["count"]:
+		start = ((totals["count"] - 1) // page_length) * page_length
+
+	rows = frappe.db.sql(
+		"SELECT t.* FROM ({grouped}) t {outer_where} ORDER BY {order} LIMIT {limit} OFFSET {offset}".format(
+			grouped=grouped, outer_where=outer_where, order=order, limit=page_length, offset=start,
+		),
+		params,
+		as_dict=True,
+	)
+
+	kpis = None
+	if cint(with_kpis):
+		kpis = _sales_activity_totals(group_by, grouped, "", params) if filtered else totals
+
+	return {
+		"currency": currency, "group_by": group_by, "rows": rows,
+		"totals": totals, "kpis": kpis,
+		"start": start, "page_length": page_length,
+		# kept for older clients
+		"total_count": totals["count"],
+	}
+
+
+@frappe.whitelist()
+def get_sales_activity_all(from_date=None, to_date=None, company=None, branch=None,
+                           customer=None, customer_group=None, group_by=None,
+                           search=None, column_filters=None, sort_col=None, sort_dir=None):
+	"""Every filtered row (for Print), refused past SALES_ACTIVITY_PRINT_MAX rows."""
+	_assert_access()
+	group_by, grouped, outer_where, order, params, _filtered = _sales_activity_query(
+		from_date, to_date, company, branch, customer, customer_group,
+		group_by, search, column_filters, sort_col, sort_dir,
+	)
+	rows = frappe.db.sql(
+		"SELECT t.* FROM ({grouped}) t {outer_where} ORDER BY {order} LIMIT {limit}".format(
+			grouped=grouped, outer_where=outer_where, order=order, limit=SALES_ACTIVITY_PRINT_MAX + 1,
+		),
+		params,
+		as_dict=True,
+	)
+	if len(rows) > SALES_ACTIVITY_PRINT_MAX:
+		return {"too_many": 1, "max": SALES_ACTIVITY_PRINT_MAX, "rows": []}
+	return {"too_many": 0, "max": SALES_ACTIVITY_PRINT_MAX, "rows": rows}
+
+
+@frappe.whitelist()
+def export_sales_activity_xlsx(columns, from_date=None, to_date=None, company=None, branch=None,
+                               customer=None, customer_group=None, group_by=None,
+                               search=None, column_filters=None, sort_col=None, sort_dir=None):
+	"""Excel of every filtered row, built here so the browser never holds the full set.
+
+	`columns` is the [{id, label}] list the page shows (ids are checked against the whitelist).
+	"""
+	_assert_access()
+	group_by, grouped, outer_where, order, params, _filtered = _sales_activity_query(
+		from_date, to_date, company, branch, customer, customer_group,
+		group_by, search, column_filters, sort_col, sort_dir,
+	)
+	if isinstance(columns, str):
+		columns = frappe.parse_json(columns)
+	allowed = SALES_ACTIVITY_COLS[group_by]
+	columns = [c for c in (columns or []) if c.get("id") in allowed]
+	if not columns:
+		frappe.throw(_("No columns to export."))
+
+	rows = frappe.db.sql(
+		"SELECT t.* FROM ({grouped}) t {outer_where} ORDER BY {order}".format(
+			grouped=grouped, outer_where=outer_where, order=order,
+		),
+		params,
+		as_dict=True,
+	)
+	data = []
+	for r in rows:
+		line = []
+		for c in columns:
+			v = r.get(c["id"])
+			line.append(flt(v) if allowed[c["id"]] != "text" else ("" if v is None else str(v)))
+		data.append(line)
+	title = "Sales by Item" if group_by == "item" else "Sales by Transaction"
+	return export_table_xlsx(title, [c.get("label") or c["id"] for c in columns], data)
 
 
 @frappe.whitelist()
 def get_sales_activity_detail(group_by, key, from_date=None, to_date=None, company=None,
                               branch=None, customer=None, customer_group=None):
-	"""Drill-down: items of an invoice, or transactions for an item."""
+	"""Drill-down: items of an invoice, or transactions for an item (newest first, capped)."""
 	_assert_access()
 	group_by = (group_by or "transaction").lower()
 	currency = _company_currency(company)
+	total = None
 
 	if group_by == "item":
 		conds, params = _sales_activity_filters(from_date, to_date, company, branch, customer, customer_group)
 		conds.append("sii.item_code = %(item_code)s")
 		params["item_code"] = key
+		where = " AND ".join(conds)
+		total = frappe.db.sql(
+			"""
+			SELECT COUNT(*) FROM `tabSales Invoice Item` sii
+			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
+			WHERE {where}
+			""".format(where=where),
+			params,
+		)[0][0]
 		rows = frappe.db.sql(
 			"""
 			SELECT
@@ -1959,7 +2178,8 @@ def get_sales_activity_detail(group_by, key, from_date=None, to_date=None, compa
 			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
 			WHERE {where}
 			ORDER BY si.posting_date DESC, si.name DESC
-			""".format(where=" AND ".join(conds)),
+			LIMIT {limit}
+			""".format(where=where, limit=SALES_ACTIVITY_DETAIL_MAX),
 			params,
 			as_dict=True,
 		)
@@ -1982,7 +2202,8 @@ def get_sales_activity_detail(group_by, key, from_date=None, to_date=None, compa
 			as_dict=True,
 		)
 
-	return {"currency": currency, "group_by": group_by, "rows": rows}
+	return {"currency": currency, "group_by": group_by, "rows": rows,
+	        "total": total if total is not None else len(rows)}
 
 
 # --------------------------------------------------------------------------- #

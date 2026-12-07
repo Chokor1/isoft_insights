@@ -3,7 +3,12 @@
 // Isoft Insights - Sales activity report.
 // Group by Transaction (expand -> items) or by Item (expand -> transactions).
 // Filters: date range, branch, customer, customer group.
+// Paged on the server: search, column filters, sorting and totals run in SQL and
+// only one page of rows reaches the browser (a year can be 20k+ invoices).
 frappe.provide('isoft_insights.views');
+
+const PAGE_SIZES = [50, 100, 250, 500];
+const PRINT_MAX = 5000;  // mirrors SALES_ACTIVITY_PRINT_MAX in utils.py
 
 isoft_insights.util = isoft_insights.util || {
 	esc: (s) => frappe.utils.escape_html(s == null ? '' : String(s)),
@@ -15,17 +20,18 @@ isoft_insights.views.salesreport = function (ctx) {
 	const st = ctx.state.salesreport = ctx.state.salesreport || {
 		from: startOfYear(), to: frappe.datetime.get_today(),
 		branch: '', customer: '', customer_group: '', group_by: 'transaction',
-		search: '', colf: {}, sort: { col: null, dir: 'desc' }
+		search: '', colf: {}, sort: { col: null, dir: 'desc' }, start: 0, page_length: 100
 	};
 	st.colf = st.colf || {};
 	st.sort = st.sort || { col: null, dir: 'desc' };
+	st.start = cint(st.start);
+	if (!PAGE_SIZES.includes(cint(st.page_length))) st.page_length = 100;
 	injectStyles();
 
 	// ---- column definitions per mode ----
 	const MODES = {
 		transaction: {
 			keyOf: (r) => r.invoice,
-			searchOf: (r) => ((r.invoice || '') + ' ' + (r.customer_name || '')).toLowerCase(),
 			cols: [
 				{ id: 'invoice', label: 'Invoice', type: 'text', get: (r) => r.invoice || '' },
 				{ id: 'posting_date', label: 'Date', type: 'text', get: (r) => r.posting_date || '' },
@@ -39,7 +45,6 @@ isoft_insights.views.salesreport = function (ctx) {
 		},
 		item: {
 			keyOf: (r) => r.item_code,
-			searchOf: (r) => ((r.item_code || '') + ' ' + (r.item_name || '')).toLowerCase(),
 			cols: [
 				{ id: 'item_code', label: 'Item', type: 'text', get: (r) => r.item_code || '' },
 				{ id: 'item_name', label: 'Description', type: 'text', get: (r) => r.item_name || '' },
@@ -82,7 +87,9 @@ isoft_insights.views.salesreport = function (ctx) {
 		return Object.assign({}, m, { cols: m.cols.filter((c) => c.id !== hide) });
 	};
 
-	let lastRows = [];
+	let lastRows = [];     // the current page only
+	let lastTotals = {};   // over every row matching search + column filters
+	let reqSeq = 0;        // only the newest request may paint
 
 	// Display name of the customer currently filtered on (falls back to its code).
 	const custLabel = () => {
@@ -152,49 +159,25 @@ isoft_insights.views.salesreport = function (ctx) {
 		`);
 	};
 
-	// ---- filtering / sorting ----
-	const numPred = (raw) => {
-		const s = (raw || '').trim();
-		if (!s) return null;
-		const num = (x) => flt(String(x).replace(/[, ]/g, ''));
-		let m = s.match(/^(>=|<=|>|<|=)?\s*(-?[\d.,]+)$/);
-		if (m) {
-			const op = m[1] || '=', n = num(m[2]);
-			return (v) => op === '>' ? v > n : op === '<' ? v < n
-				: op === '>=' ? v >= n : op === '<=' ? v <= n : Math.abs(v - n) < 0.005;
-		}
-		m = s.match(/^(-?[\d.,]+)\s*-\s*(-?[\d.,]+)$/);
-		if (m) { const a = num(m[1]), b = num(m[2]); return (v) => v >= a && v <= b; }
-		return null;
+	// ---- server query (search, column filters, sort run in SQL; see get_sales_activity) ----
+	const queryArgs = () => {
+		const colf = {};
+		Object.keys(st.colf || {}).forEach((k) => { if ((st.colf[k] || '').trim()) colf[k] = st.colf[k]; });
+		return {
+			from_date: st.from || null, to_date: st.to || null,
+			company: ctx.app.filters().company, branch: st.branch || null,
+			customer: st.customer || null, customer_group: st.customer_group || null,
+			group_by: st.group_by,
+			search: (st.search || '').trim() || null,
+			column_filters: Object.keys(colf).length ? JSON.stringify(colf) : null,
+			sort_col: st.sort.col || null, sort_dir: st.sort.dir || null
+		};
 	};
 
-	const filteredRows = () => {
-		const m = mode();
-		const term = (st.search || '').toLowerCase().trim();
-		const preds = m.cols.map((c) => {
-			const raw = st.colf[c.id];
-			if (!raw) return null;
-			if (c.type === 'text') {
-				const t = String(raw).toLowerCase();
-				return (r) => String(c.get(r)).toLowerCase().includes(t);
-			}
-			const p = numPred(raw);
-			return p ? (r) => p(c.get(r)) : null;
-		}).filter(Boolean);
-
-		const out = lastRows.filter((r) => (!term || m.searchOf(r).includes(term)) && preds.every((p) => p(r)));
-		const col = st.sort.col && m.cols.find((c) => c.id === st.sort.col);
-		if (col) {
-			const dir = st.sort.dir === 'asc' ? 1 : -1;
-			out.sort((a, b) => {
-				let va = col.get(a), vb = col.get(b);
-				if (col.type === 'text') { va = String(va).toLowerCase(); vb = String(vb).toLowerCase(); }
-				if (va < vb) return -dir;
-				if (va > vb) return dir;
-				return 0;
-			});
-		}
-		return out;
+	let debounceTimer = null;
+	const debouncedFetch = () => {
+		clearTimeout(debounceTimer);
+		debounceTimer = setTimeout(() => { st.start = 0; fetchPage(false); }, 350);
 	};
 
 	const cellHtml = (c, r) => {
@@ -205,11 +188,34 @@ isoft_insights.views.salesreport = function (ctx) {
 		return `<td>${esc(v)}</td>`;
 	};
 
+	const paintPager = () => {
+		const total = cint(lastTotals.count);
+		const $p = ctx.$content.find('#ii-sr-pager');
+		if (!total) { $p.empty(); return; }
+		const size = cint(st.page_length);
+		const page = Math.floor(st.start / size) + 1;
+		const pages = Math.max(1, Math.ceil(total / size));
+		const from = st.start + 1, to = Math.min(st.start + size, total);
+		const sizes = PAGE_SIZES.map((n) => `<option value="${n}" ${n === size ? 'selected' : ''}>${n}</option>`).join('');
+		$p.html(`
+			<span class="sr-pg-info">Rows ${ctx.number(from)}–${ctx.number(to)} of ${ctx.number(total)}</span>
+			<span class="sr-pg-nav">
+				<button class="btn btn-default btn-xs" data-pg="first" ${page <= 1 ? 'disabled' : ''} title="First page">«</button>
+				<button class="btn btn-default btn-xs" data-pg="prev" ${page <= 1 ? 'disabled' : ''} title="Previous page">‹</button>
+				<span>Page ${ctx.number(page)} of ${ctx.number(pages)}</span>
+				<button class="btn btn-default btn-xs" data-pg="next" ${page >= pages ? 'disabled' : ''} title="Next page">›</button>
+				<button class="btn btn-default btn-xs" data-pg="last" ${page >= pages ? 'disabled' : ''} title="Last page">»</button>
+			</span>
+			<label class="sr-pg-size">Rows per page <select class="form-control ii-input" id="sr-pgsize">${sizes}</select></label>
+		`);
+	};
+
 	const paint = () => {
 		const m = mode();
-		const rows = filteredRows();
+		const rows = lastRows;
 		const $tb = ctx.$content.find('#ii-sr-tbody');
 		const $tf = ctx.$content.find('#ii-sr-tfoot');
+		paintPager();
 		if (!rows.length) {
 			$tb.html(`<tr><td colspan="${m.cols.length}">${isoft_insights.util.empty('No rows match the filters.')}</td></tr>`);
 			$tf.empty();
@@ -223,11 +229,13 @@ isoft_insights.views.salesreport = function (ctx) {
 			return `<tr class="ii-sr-row" data-key="${esc(m.keyOf(r))}">${cells}</tr>`;
 		}).join(''));
 
-		const sum = (id) => rows.reduce((a, r) => a + flt(m.cols.find((c) => c.id === id).get(r)), 0);
+		// Footer = totals over every filtered row (all pages), worked out on the server.
 		const foot = m.cols.map((c, i) => {
-			if (i === 0) return `<td>Total (${rows.length})</td>`;
-			if (c.type === 'money') return `<td class="ii-num">${ctx.money(sum(c.id))}</td>`;
-			if (c.type === 'num') return `<td class="ii-num">${ctx.number(sum(c.id))}</td>`;
+			if (i === 0) return `<td>Total (${ctx.number(cint(lastTotals.count))})</td>`;
+			const v = lastTotals[c.id];
+			if (v == null) return '<td></td>';
+			if (c.type === 'money') return `<td class="ii-num">${ctx.money(v)}</td>`;
+			if (c.type === 'num') return `<td class="ii-num">${ctx.number(v)}</td>`;
 			return '<td></td>';
 		}).join('');
 		$tf.html(`<tr class="ii-totrow">${foot}</tr>`);
@@ -263,6 +271,7 @@ isoft_insights.views.salesreport = function (ctx) {
 				<tbody id="ii-sr-tbody"></tbody>
 				<tfoot id="ii-sr-tfoot"></tfoot>
 			</table>
+			<div class="sr-pager" id="ii-sr-pager"></div>
 		`);
 		updateSortIndicators();
 		paint();
@@ -283,10 +292,14 @@ isoft_insights.views.salesreport = function (ctx) {
 					<td class="ii-num">${ctx.money(d.rate)}</td>
 					<td class="ii-num">${ctx.money(d.net_amount)}</td>
 				</tr>`).join('');
+			const total = cint(data.total);
+			const capped = total > rows.length
+				? `<div class="sr-capnote">Showing the latest ${ctx.number(rows.length)} of ${ctx.number(total)} transactions — narrow the dates or filters to see older ones.</div>`
+				: '';
 			return `<table class="ii-subtable">
 				<thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Branch</th>
 					<th class="ii-num">Qty</th><th class="ii-num">Rate</th><th class="ii-num">Net Amount</th></tr></thead>
-				<tbody>${lines}</tbody></table>`;
+				<tbody>${lines}</tbody></table>${capped}`;
 		}
 		const lines = rows.map((d) => `
 			<tr>
@@ -336,27 +349,61 @@ isoft_insights.views.salesreport = function (ctx) {
 		if (st.sort.col === col) st.sort.dir = st.sort.dir === 'asc' ? 'desc' : 'asc';
 		else { st.sort.col = col; st.sort.dir = (def && def.type === 'text') ? 'asc' : 'desc'; }
 		updateSortIndicators();
-		paint();
+		st.start = 0;
+		fetchPage(false);
 	});
 
 	ctx.$content.off('input', '.ii-colf').on('input', '.ii-colf', function () {
 		st.colf[$(this).data('col')] = $(this).val();
-		paint();
+		debouncedFetch();
+	});
+
+	ctx.$content.off('click', '#ii-sr-pager [data-pg]').on('click', '#ii-sr-pager [data-pg]', function () {
+		const size = cint(st.page_length), total = cint(lastTotals.count);
+		const lastStart = Math.max(0, Math.floor((total - 1) / size) * size);
+		const pg = $(this).data('pg');
+		st.start = pg === 'first' ? 0 : pg === 'prev' ? Math.max(0, st.start - size)
+			: pg === 'next' ? Math.min(lastStart, st.start + size) : lastStart;
+		fetchPage(false);
+	});
+
+	ctx.$content.off('change', '#sr-pgsize').on('change', '#sr-pgsize', function () {
+		st.page_length = cint($(this).val()) || 100;
+		st.start = 0;
+		fetchPage(false);
 	});
 
 	// ---- load ----
-	function load() {
-		ctx.$content.find('#ii-sr-body').html('<div class="ii-loading"><i class="fa fa-spinner fa-spin"></i> Loading…</div>');
-		ctx.api('get_sales_activity', {
-			from_date: st.from || null, to_date: st.to || null,
-			company: ctx.app.filters().company, branch: st.branch || null,
-			customer: st.customer || null, customer_group: st.customer_group || null,
-			group_by: st.group_by
-		}).then((data) => {
+	// fetchPage(true): top filters changed -> rebuild the table and the KPI cards.
+	// fetchPage(false): page / sort / search / column filter -> refresh rows + footer only,
+	// keeping the filter inputs (and their focus) in place.
+	function fetchPage(full) {
+		const seq = ++reqSeq;
+		const $body = ctx.$content.find('#ii-sr-body');
+		const hasTable = !full && ctx.$content.find('#ii-sr-tbody').length;
+		if (hasTable) $body.addClass('sr-busy');
+		else $body.html('<div class="ii-loading"><i class="fa fa-spinner fa-spin"></i> Loading…</div>');
+
+		ctx.api('get_sales_activity', Object.assign(queryArgs(), {
+			start: st.start, page_length: st.page_length, with_kpis: full ? 1 : 0
+		})).then((data) => {
+			if (seq !== reqSeq) return;  // a newer request is on its way
 			lastRows = (data && data.rows) || [];
-			renderKpis((data && data.totals) || {}, data && data.currency);
-			renderTable();
-		}).catch(() => ctx.$content.find('#ii-sr-body').html(isoft_insights.util.empty('Could not load sales.')));
+			lastTotals = (data && data.totals) || {};
+			st.start = cint(data && data.start);
+			if (full) renderKpis((data && data.kpis) || lastTotals, data && data.currency);
+			$body.removeClass('sr-busy');
+			if (hasTable) paint(); else renderTable();
+		}).catch(() => {
+			if (seq !== reqSeq) return;
+			$body.removeClass('sr-busy').html(isoft_insights.util.empty('Could not load sales. Try a shorter date range, then Refresh.'));
+		});
+	}
+
+	function load() {
+		clearTimeout(debounceTimer);
+		st.start = 0;
+		fetchPage(true);
 	}
 
 	ctx.$content.find('#sr-from').on('change', function () { st.from = $(this).val(); load(); });
@@ -367,7 +414,7 @@ isoft_insights.views.salesreport = function (ctx) {
 		st.group_by = $(this).val(); st.colf = {}; st.sort = { col: null, dir: 'desc' }; load();
 	});
 	ctx.$content.find('#sr-reload').on('click', load);
-	ctx.$content.find('#sr-search').on('input', function () { st.search = $(this).val(); paint(); });
+	ctx.$content.find('#sr-search').on('input', function () { st.search = $(this).val(); debouncedFetch(); });
 
 	// ---- export / print (uses the rows currently displayed, i.e. filtered + sorted) ----
 	const reportTitle = () => (st.group_by === 'item' ? 'Sales by Item' : 'Sales by Transaction');
@@ -379,20 +426,44 @@ isoft_insights.views.salesreport = function (ctx) {
 		return l;
 	};
 
+	// Excel: built on the server from every filtered row (all pages), in the on-screen order.
 	ctx.$content.find('#sr-xlsx').on('click', function () {
+		if (!cint(lastTotals.count)) { frappe.msgprint(__('Nothing to export.')); return; }
 		const m = mode();
-		const rows = filteredRows();
-		// Numbers exported as real numbers so Excel can total them.
-		const data = rows.map((r) => m.cols.map((c) => {
-			const v = c.get(r);
-			return (c.type === 'money' || c.type === 'num') ? flt(v) : String(v == null ? '' : v);
-		}));
-		isoft_insights.exportXlsx(reportTitle(), m.cols.map((c) => c.label), data);
+		frappe.call({
+			method: isoft_insights.METHOD + 'export_sales_activity_xlsx',
+			args: Object.assign(queryArgs(), {
+				columns: JSON.stringify(m.cols.map((c) => ({ id: c.id, label: c.label })))
+			}),
+			freeze: true, freeze_message: __('Building Excel…')
+		}).then((r) => isoft_insights.saveXlsx(r.message));
 	});
 
+	// Print: every filtered row, up to PRINT_MAX (a bigger print would hang the browser).
 	ctx.$content.find('#sr-print').on('click', function () {
+		const total = cint(lastTotals.count);
+		if (!total) { frappe.msgprint(__('Nothing to print.')); return; }
+		if (total > PRINT_MAX) {
+			frappe.msgprint(__('{0} rows is too many to print (limit {1}). Narrow the filters or use Export to Excel.',
+				[ctx.number(total), ctx.number(PRINT_MAX)]));
+			return;
+		}
+		frappe.call({
+			method: isoft_insights.METHOD + 'get_sales_activity_all',
+			args: queryArgs(),
+			freeze: true, freeze_message: __('Preparing print…')
+		}).then((r) => {
+			const res = r.message || {};
+			if (res.too_many) {
+				frappe.msgprint(__('Too many rows to print (limit {0}). Narrow the filters or use Export to Excel.', [ctx.number(res.max)]));
+				return;
+			}
+			printRows(res.rows || []);
+		});
+	});
+
+	const printRows = (rows) => {
 		const m = mode();
-		const rows = filteredRows();
 		const data = rows.map((r) => m.cols.map((c) => {
 			const v = c.get(r);
 			if (c.type === 'money') return ctx.money(v);
@@ -415,7 +486,7 @@ isoft_insights.views.salesreport = function (ctx) {
 			rows: data,
 			landscape: true
 		});
-	});
+	};
 
 	load();
 };
@@ -444,6 +515,15 @@ function injectStyles() {
 			font-weight: 700; background: var(--ii-bg); color: var(--ii-muted); border: 1px solid var(--ii-border); cursor: help; }
 		.sr-ctx { display: inline-flex; align-items: center; gap: 5px; margin-left: 8px; padding: 2px 9px; border-radius: 20px;
 			font-size: 12px; font-weight: 600; background: var(--ii-primary); color: #fff; }
+		#ii-sr-body.sr-busy #ii-sr-tbody { opacity: .45; pointer-events: none; transition: opacity .15s; }
+		.sr-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 10px 2px 2px;
+			font-size: 12px; color: var(--ii-muted); }
+		.sr-pager:empty { display: none; }
+		.sr-pg-nav { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+		.sr-pg-nav .btn { min-width: 28px; }
+		.sr-pg-size { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 500; }
+		.sr-pg-size select { width: 72px !important; min-width: 0 !important; height: 28px; padding: 2px 6px; }
+		.sr-capnote { margin-top: 6px; font-size: 12px; color: var(--ii-muted); }
 	</style>`);
 }
 })();

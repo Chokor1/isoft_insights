@@ -108,11 +108,16 @@ isoft_insights.App = class App {
 	// ---- shared helpers used by view components ----
 	api(method, args) {
 		return new Promise((resolve, reject) => {
+			let settled = false;
+			const settle = (fn, v) => { if (!settled) { settled = true; fn(v); } };
 			frappe.call({
 				method: isoft_insights.METHOD + method,
 				args: args || {},
-				callback: (r) => resolve(r.message),
-				error: (e) => reject(e)
+				callback: (r) => settle(resolve, r.message),
+				error: (e) => settle(reject, e),
+				// v13 never calls `error` on 502/504/403 or a DB timeout/deadlock, which left
+				// views spinning forever. Deferred so a real callback/error still wins.
+				always: () => setTimeout(() => settle(reject, new Error('Request failed: ' + method)), 0)
 			});
 		});
 	}
@@ -1131,20 +1136,23 @@ isoft_insights.exportXlsx = function (title, columns, rows) {
 		method: isoft_insights.METHOD + 'export_table_xlsx',
 		args: { title: title, columns: JSON.stringify(columns), rows: JSON.stringify(rows) },
 		freeze: true, freeze_message: __('Building Excel…')
-	}).then((r) => {
-		const res = r.message;
-		if (!res || !res.content) { frappe.msgprint(__('Could not build the file.')); return; }
-		const bin = atob(res.content);
-		const arr = new Uint8Array(bin.length);
-		for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-		const blob = new Blob([arr], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-		const a = document.createElement('a');
-		a.href = URL.createObjectURL(blob);
-		a.download = res.filename || 'export.xlsx';
-		document.body.appendChild(a);
-		a.click();
-		setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
-	}).catch(() => frappe.msgprint(__('Could not export.')));
+	}).then((r) => isoft_insights.saveXlsx(r.message))
+		.catch(() => frappe.msgprint(__('Could not export.')));
+};
+
+// Save a {filename, content(base64)} result returned by the server as an .xlsx download.
+isoft_insights.saveXlsx = function (res) {
+	if (!res || !res.content) { frappe.msgprint(__('Could not build the file.')); return; }
+	const bin = atob(res.content);
+	const arr = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+	const blob = new Blob([arr], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+	const a = document.createElement('a');
+	a.href = URL.createObjectURL(blob);
+	a.download = res.filename || 'export.xlsx';
+	document.body.appendChild(a);
+	a.click();
+	setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
 };
 
 // --------------------------------------------------------------------------- //

@@ -21,10 +21,13 @@ function fmt(value) {
 	return (n < 0 ? '-' : '') + parts[0] + ',' + parts[1];
 }
 
-function cell(value) {
-	if (value == null || value === '') return '<td class="bg-num"></td>';
+// `data-label` is what the stacked phone layout prints in place of the header
+// row, which is hidden once the table turns into one card per account.
+function cell(value, label) {
+	const attr = ` data-label="${esc(label || '')}"`;
+	if (value == null || value === '') return `<td class="bg-num"${attr}></td>`;
 	const zero = Math.abs(flt(value)) < 0.005;
-	return `<td class="bg-num${zero ? ' bg-z' : ''}">${fmt(value)}</td>`;
+	return `<td class="bg-num${zero ? ' bg-z' : ''}"${attr}>${fmt(value)}</td>`;
 }
 
 isoft_insights.views.balancete = function (ctx) {
@@ -41,16 +44,16 @@ isoft_insights.views.balancete = function (ctx) {
 	};
 
 	ctx.$content.html(`
-		<div class="ii-card">
+		<div class="ii-card" id="bg-card">
 			<div class="ii-rowfilters">
-				<label>De</label>
-				<input type="date" class="form-control ii-input" id="bg-from" value="${esc(st.from_date)}">
-				<label>Até</label>
-				<input type="date" class="form-control ii-input" id="bg-to" value="${esc(st.to_date)}">
-				<label>Lançamento</label>
-				<select class="form-control ii-input" id="bg-vt"></select>
-				<label>Nível</label>
-				<select class="form-control ii-input" id="bg-depth"></select>
+				<span class="bg-f"><label>De</label>
+					<input type="date" class="form-control ii-input" id="bg-from" value="${esc(st.from_date)}"></span>
+				<span class="bg-f"><label>Até</label>
+					<input type="date" class="form-control ii-input" id="bg-to" value="${esc(st.to_date)}"></span>
+				<span class="bg-f"><label>Lançamento</label>
+					<select class="form-control ii-input" id="bg-vt"></select></span>
+				<span class="bg-f"><label>Nível</label>
+					<select class="form-control ii-input" id="bg-depth"></select></span>
 				<label class="bg-check"><input type="checkbox" id="bg-moved" ${st.only_with_movement ? 'checked' : ''}> Só com movimento</label>
 				<label class="bg-check"><input type="checkbox" id="bg-open" ${st.include_opening ? 'checked' : ''}> Saldo inicial</label>
 				<span class="bg-tools">
@@ -122,26 +125,30 @@ isoft_insights.views.balancete = function (ctx) {
 
 	const rowHtml = (r) => {
 		const opening = cint(data.include_opening);
+		const labels = columns().slice(2).map((c) => c[0]);
 		const money = opening
 			? [r.opening_debit, r.opening_credit, r.debit, r.credit, r.saldo_debit, r.saldo_credit]
 			: [r.debit, r.credit, r.saldo_debit, r.saldo_credit];
+		const cells = money.map((v, i) => cell(v, labels[i])).join('');
 
 		if (r.kind === 'account') {
-			const pad = 10 + r.level * 18;
 			const caret = r.has_children
 				? '<i class="fa fa-chevron-right bg-caret"></i>'
 				: '<i class="bg-caret-space"></i>';
-			return `<tr class="bg-row${r.is_group ? ' bg-grp' : ''}" data-account="${esc(r.account)}" data-level="${r.level}">
-				<td class="bg-code" style="padding-left:${pad}px">${caret}${esc(r.number)}</td>
+			// The indent is a custom property, not a padding, so the narrow
+			// layout can tighten the step without re-rendering.
+			return `<tr class="bg-row${r.is_group ? ' bg-grp' : ''}" data-account="${esc(r.account)}"
+					data-level="${r.level}" style="--bg-indent:${r.level}">
+				<td class="bg-code">${caret}${esc(r.number)}</td>
 				<td class="bg-name">${esc(r.name)}</td>
-				${money.map(cell).join('')}
+				${cells}
 			</tr>`;
 		}
 
 		const isTotal = r.kind === 'total' || r.kind === 'total_saldos';
 		return `<tr class="bg-sum${isTotal ? ' bg-sum-grand' : ''}">
 			<td colspan="2" class="bg-sum-label">${esc(r.label)}</td>
-			${money.map(cell).join('')}
+			${cells}
 		</tr>`;
 	};
 
@@ -167,10 +174,12 @@ isoft_insights.views.balancete = function (ctx) {
 				<div>Balancete Geral · ${esc(data.from_date)} a ${esc(data.to_date)}
 					· Lançamento: ${esc(data.voucher_type || '<TODOS>')} · ${esc(data.currency || '')}</div>
 			</div>
-			<table class="ii-table bg-table">
-				<thead><tr>${cols.map(([label, cls]) => `<th class="${cls === 'num' ? 'bg-num' : ''}">${esc(label)}</th>`).join('')}</tr></thead>
-				<tbody>${rows.map(rowHtml).join('')}</tbody>
-			</table>
+			<div class="bg-table-wrap">
+				<table class="ii-table bg-table${cols.length > 6 ? ' bg-wide' : ''}">
+					<thead><tr>${cols.map(([label, cls]) => `<th class="${cls === 'num' ? 'bg-num' : ''}">${esc(label)}</th>`).join('')}</tr></thead>
+					<tbody>${rows.map(rowHtml).join('')}</tbody>
+				</table>
+			</div>
 		`);
 	};
 
@@ -261,10 +270,10 @@ function entriesHtml(res) {
 	const more = cint(res.truncated)
 		? '<div class="bg-trunc">Apenas os primeiros lançamentos são mostrados. Reduza o período para ver o resto.</div>'
 		: '';
-	return `<table class="bg-subtable">
+	return `<div class="bg-sub-wrap"><table class="bg-subtable">
 		<thead><tr><th>Data</th><th>Documento</th><th>Conta</th><th>Entidade</th><th>Descrição</th>
 			<th class="bg-num">Débito</th><th class="bg-num">Crédito</th></tr></thead>
-		<tbody>${lines}</tbody></table>${more}`;
+		<tbody>${lines}</tbody></table></div>${more}`;
 }
 
 function exportXlsx(ctx, data, cols) {
@@ -312,10 +321,14 @@ function injectStyles() {
 		.bg-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ii-muted); font-weight: 600; margin: 0 0 0 6px; }
 		.bg-tools { display: inline-flex; align-items: center; gap: 10px; margin-left: auto; }
 		.bg-tools .ii-search { width: 190px; }
+		.bg-f { display: inline-flex; align-items: center; gap: 6px; }
+		.bg-f > label { margin-left: 0; }
+		.bg-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 		.bg-table td, .bg-table th { padding: 6px 12px; }
 		.bg-table .bg-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 		.bg-table .bg-z { color: var(--ii-faint); }
-		.bg-table .bg-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap; }
+		.bg-table .bg-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap;
+			padding-left: calc(12px + var(--bg-indent, 0) * 18px); }
 		.bg-table .bg-name { color: var(--ii-text-2); }
 		.bg-table tr.bg-grp > td.bg-code, .bg-table tr.bg-grp > td.bg-name { font-weight: 700; color: var(--ii-text); }
 		.bg-table tr.bg-row { cursor: pointer; }
@@ -336,8 +349,95 @@ function injectStyles() {
 		.bg-vt { color: var(--ii-faint); font-size: 10.5px; margin-left: 6px; }
 		.bg-trunc { color: var(--ii-warn); font-size: 11.5px; margin-top: 8px; }
 		.bg-printhead { display: none; }
+
+		/* ---- Narrow screens -------------------------------------------------
+		   Two steps. Down to a tablet the table keeps its shape and scrolls
+		   sideways; below that it stops being a table at all and becomes one
+		   card per account, because six columns of Angolan kwanza figures do
+		   not fit a phone no matter how small the type gets. */
+		@media (max-width: 1180px) {
+			.bg-table { min-width: 720px; }
+			.bg-table.bg-wide { min-width: 940px; }
+		}
+		@media (max-width: 860px) {
+			#bg-card .ii-rowfilters { gap: 8px 10px; }
+			.bg-tools { margin-left: 0; width: 100%; }
+			.bg-tools .ii-search { flex: 1 1 auto; width: auto; min-width: 0 !important; }
+
+			.bg-table-wrap { overflow: visible; }
+			.bg-table, .bg-table tbody, .bg-table tr, .bg-table td { display: block; }
+			.bg-table { min-width: 0; }
+			.bg-table.bg-wide { min-width: 0; }
+			.bg-table thead { display: none; }
+			.bg-table tbody tr:hover { background: transparent; }
+			.bg-table td, .bg-table th { padding: 0; }
+
+			.bg-table tr.bg-row {
+				border: 1px solid var(--ii-border); border-radius: 10px;
+				margin: 0 0 8px; padding: 9px 12px; background: var(--ii-card);
+			}
+			.bg-table tr.bg-row.open { background: var(--ii-soft); }
+			.bg-table tr.bg-row > td { border: none; background: transparent; }
+			.bg-table tr.bg-row.open > td { background: transparent; }
+			/* a tighter indent step: four levels deep still has to fit 360px */
+			.bg-table tr.bg-row > td.bg-code {
+				font-size: 13px; font-weight: 700; color: var(--ii-text);
+				padding-left: calc(var(--bg-indent, 0) * 9px);
+			}
+			.bg-table tr.bg-row > td.bg-name {
+				color: var(--ii-muted); font-size: 12px; margin: 1px 0 6px;
+				padding-left: calc(var(--bg-indent, 0) * 9px); white-space: normal;
+			}
+			.bg-table tr.bg-sum {
+				border: 1px solid var(--ii-border-2); border-radius: 10px;
+				margin: 0 0 10px; padding: 8px 12px; background: var(--ii-bg-2);
+			}
+			.bg-table tr.bg-sum > td { border: none; background: transparent; }
+			.bg-table tr.bg-sum-grand { background: var(--ii-soft-solid); }
+			.bg-table tr.bg-sum .bg-sum-label { text-align: left; margin-bottom: 2px; }
+			.bg-table tr.bg-row > td.bg-num, .bg-table tr.bg-sum > td.bg-num {
+				display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+				padding: 3px 0; border-top: 1px dashed var(--ii-border); font-size: 12.5px;
+			}
+			.bg-table tr.bg-row > td.bg-num::before, .bg-table tr.bg-sum > td.bg-num::before {
+				content: attr(data-label); color: var(--ii-muted); font-weight: 600;
+				text-transform: uppercase; font-size: 10px; letter-spacing: .04em; white-space: nowrap;
+			}
+			/* "Soma Saldos" leaves the movement cells empty - no empty rows for them */
+			.bg-table tr.bg-sum > td.bg-num:empty { display: none; }
+
+			.bg-table tr.bg-drill > td { padding: 8px 0 2px; }
+			.bg-sub-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+			.bg-subtable { min-width: 640px; }
+		}
+		/* A tablet still has room for two figures side by side, which halves the
+		   height of every card; a phone does not. */
+		@media (min-width: 561px) and (max-width: 860px) {
+			.bg-table tr.bg-row, .bg-table tr.bg-sum {
+				display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; align-content: start;
+			}
+			.bg-table tr.bg-row > td.bg-code, .bg-table tr.bg-row > td.bg-name,
+			.bg-table tr.bg-sum > td.bg-sum-label { grid-column: 1 / -1; }
+		}
+		@media (max-width: 640px) {
+			/* the label goes above the control, so each field gets the full half-width */
+			.bg-f { flex: 1 1 calc(50% - 10px); min-width: 0; flex-direction: column; align-items: stretch; gap: 2px; }
+			.bg-f > label { margin: 0; }
+			.bg-f > .ii-input { flex: 1 1 auto; width: 100%; min-width: 0; }
+			.bg-check { flex: 1 1 calc(50% - 10px); margin-left: 0; }
+			#bg-kpis .ii-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+			#bg-kpis .ii-kpi { padding: 10px 12px; }
+			#bg-kpis .ii-kpi-label { font-size: 10px; }
+			#bg-kpis .ii-kpi-value { font-size: 16px; margin-top: 3px; }
+			#bg-card .ii-card-title .ii-pill { margin-left: 0; }
+		}
+		@media (max-width: 430px) {
+			#bg-kpis .ii-kpi-value { font-size: 14px; letter-spacing: -.01em; }
+			.bg-table tr.bg-row, .bg-table tr.bg-sum { padding: 8px 10px; }
+			.bg-table tr.bg-row > td.bg-num, .bg-table tr.bg-sum > td.bg-num { font-size: 12px; }
+		}
 		@media print {
-			.ii-grid, .bg-drill, .ii-card-title { display: none !important; }
+			#bg-card .ii-grid, #bg-card .bg-drill, #bg-card .ii-card-title { display: none !important; }
 			.bg-printhead { display: block; margin-bottom: 10px; font-size: 11px; color: #000; }
 			.bg-print-co { font-size: 15px; font-weight: 700; }
 			.bg-table { font-size: 10px; }
